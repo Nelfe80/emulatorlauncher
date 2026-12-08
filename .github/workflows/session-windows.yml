@@ -1,0 +1,32 @@
+name: Launcher Windows validation
+on:
+  push:
+    branches: [session/native-launch-v1]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Restore .NET Framework 4.0 targeting pack
+        shell: pwsh
+        run: nuget install Microsoft.NETFramework.ReferenceAssemblies.net40 -Version 1.0.3 -OutputDirectory "$env:RUNNER_TEMP/reference" -NonInteractive
+      - name: Build launcher
+        shell: pwsh
+        run: |
+          $pack = "$env:RUNNER_TEMP\reference\Microsoft.NETFramework.ReferenceAssemblies.net40.1.0.3\build"
+          msbuild emulatorLauncher/emulatorLauncher.csproj /m /p:Configuration=Release /p:Platform=AnyCPU "/p:TargetFrameworkRootPath=$pack" "/p:SolutionDir=$env:GITHUB_WORKSPACE\\" /p:LangVersion=7.3
+      - name: Check logical controller ports
+        shell: pwsh
+        run: |
+          & "$env:WINDIR\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File tests/netplay-devices.ps1 -Launcher emulatorLauncher/bin/Release/emulatorLauncher.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emulatorLauncher-windows
+          path: |
+            emulatorLauncher/bin/Release/emulatorLauncher.exe
+            emulatorLauncher/bin/Release/EmulatorLauncher.Common.dll
+          if-no-files-found: error

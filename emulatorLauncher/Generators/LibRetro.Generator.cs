@@ -2031,72 +2031,68 @@ namespace EmulatorLauncher.Libretro
                 else
                     retroarchConfig["netplay_custom_mitm_server"] = "";
 
-                // request device
-                if (SystemConfig.isOptSet("netplay_device_layout") && !string.IsNullOrEmpty(SystemConfig["netplay_device_layout"]))
+                ConfigureNetplayDevices(retroarchConfig, SystemConfig);
+            }
+        }
+
+        internal static void ConfigureNetplayDevices(ConfigFile retroarchConfig, ConfigFile options)
+        {
+            for (int i = 1; i <= 16; i++)
+                retroarchConfig["netplay_request_device_p" + i] = "false";
+
+            if (options.isOptSet("netplay_device_layout") && !string.IsNullOrEmpty(options["netplay_device_layout"]))
+            {
+                string layout = options["netplay_device_layout"];
+                bool isHost = options["netplaymode"] == "host" || options["netplaymode"] == "host-spectator";
+                bool isClient = options["netplaymode"] == "client" || options["netplaymode"] == "spectator";
+
+                // set value based on features
+                if (layout == "custom_slot" && options.isOptSet("netplay_custom_slot") && !string.IsNullOrEmpty(options["netplay_custom_slot"]))
                 {
-                    string layout = SystemConfig["netplay_device_layout"];
-                    bool isHost = SystemConfig["netplaymode"] == "host" || SystemConfig["netplaymode"] == "host-spectator";
-                    bool isClient = SystemConfig["netplaymode"] == "client" || SystemConfig["netplaymode"] == "spectator";
+                    string targetPorts = options["netplay_custom_slot"];
+                    string [] slots = targetPorts.Split('_');
 
-                    // cleanup
-                    for (int i = 1; i <= 8; i++)
+                    foreach (string slot in slots)
                     {
-                        retroarchConfig["netplay_request_device_p" + i] = "false";
-                    }
-                    
-                    // set value based on features
-                    if (layout == "custom_slot" && SystemConfig.isOptSet("netplay_custom_slot") && !string.IsNullOrEmpty(SystemConfig["netplay_custom_slot"]))
-                    {
-                        string targetPorts = SystemConfig["netplay_custom_slot"];
-                        string [] slots = targetPorts.Split('_');
-
-                        foreach (string slot in slots)
-                        {
-                            if (int.TryParse(slot, out int port) && port >= 1 && port <= 16)
-                                retroarchConfig["netplay_request_device_p" + port] = "true";
-                        }
-                    }
-                    else if (layout == "1_player" || layout == "custom_slot")
-                    {
-                        int targetPort = isHost ? 1 : 2;
-                        retroarchConfig["netplay_request_device_p" + targetPort] = "true";
-                    }
-                    else if (layout == "2_followed")
-                    {
-                        int startPort = isHost ? 1 : 3;
-                        retroarchConfig["netplay_request_device_p" + startPort] = "true";
-                        retroarchConfig["netplay_request_device_p" + (startPort + 1)] = "true";
-                    }
-                    else if (layout == "2_alternate")
-                    {
-                        if (isHost)
-                        {
-                            retroarchConfig["netplay_request_device_p1"] = "true";
-                            retroarchConfig["netplay_request_device_p3"] = "true";
-                        }
-                        else if (isClient)
-                        {
-                            retroarchConfig["netplay_request_device_p2"] = "true";
-                            retroarchConfig["netplay_request_device_p4"] = "true";
-                        }
-                    }
-                    else if (layout == "3_player")
-                    {
-                        int startPort = isHost ? 1 : 4;
-                        for (int i = startPort; i < (startPort + 3); i++)
-                            retroarchConfig["netplay_request_device_p" + i] = "true";
-                    }
-                    else if (layout == "4_player")
-                    {
-                        int startPort = isHost ? 1 : 5;
-                        for (int i = startPort; i < (startPort + 4); i++)
-                            retroarchConfig["netplay_request_device_p" + i] = "true";
+                        if (int.TryParse(slot, out int port) && port >= 1 && port <= 16)
+                            retroarchConfig["netplay_request_device_p" + port] = "true";
                     }
                 }
-                else
+                else if (layout == "1_player" || layout == "custom_slot")
                 {
-                    for (int i = 1; i <= 16; i++)
-                        retroarchConfig["netplay_request_device_p" + i] = "false";
+                    int targetPort = isHost ? 1 : 2;
+                    retroarchConfig["netplay_request_device_p" + targetPort] = "true";
+                }
+                else if (layout == "2_followed")
+                {
+                    int startPort = isHost ? 1 : 3;
+                    retroarchConfig["netplay_request_device_p" + startPort] = "true";
+                    retroarchConfig["netplay_request_device_p" + (startPort + 1)] = "true";
+                }
+                else if (layout == "2_alternate")
+                {
+                    if (isHost)
+                    {
+                        retroarchConfig["netplay_request_device_p1"] = "true";
+                        retroarchConfig["netplay_request_device_p3"] = "true";
+                    }
+                    else if (isClient)
+                    {
+                        retroarchConfig["netplay_request_device_p2"] = "true";
+                        retroarchConfig["netplay_request_device_p4"] = "true";
+                    }
+                }
+                else if (layout == "3_player")
+                {
+                    int startPort = isHost ? 1 : 4;
+                    for (int i = startPort; i < (startPort + 3); i++)
+                        retroarchConfig["netplay_request_device_p" + i] = "true";
+                }
+                else if (layout == "4_player")
+                {
+                    int startPort = isHost ? 1 : 5;
+                    for (int i = startPort; i < (startPort + 4); i++)
+                        retroarchConfig["netplay_request_device_p" + i] = "true";
                 }
             }
         }
