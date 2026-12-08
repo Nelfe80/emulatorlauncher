@@ -14,10 +14,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        route: [classic, launcher, frontend]
+        route: [classic, launcher, frontend, api]
     env:
-      LAUNCHER_RUN: ${{ matrix.route != 'classic' && '48005053047' || '' }}
-      ES_RUN: ${{ matrix.route == 'frontend' && '48004599222' || '' }}
+      LAUNCHER_RUN: ${{ matrix.route != 'classic' && '48005364988' || '' }}
+      ES_RUN: ${{ (matrix.route == 'frontend' || matrix.route == 'api') && '48004599222' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,6 +25,21 @@ jobs:
       - name: Install the pinned RetroBat files in an isolated test root
         shell: pwsh
         run: ./tests/launch-bench/install.ps1
+      - name: Check out the paired API source
+        if: matrix.route == 'api'
+        uses: actions/checkout@v4
+        with:
+          repository: Nelfe80/RetroBat-APIExpose
+          ref: 8de9d3f2b418e1ccbfd566d84dfb18fb25d532b1
+          path: api-source
+          persist-credentials: false
+      - name: Build the probe against the production API transport
+        if: matrix.route == 'api'
+        shell: pwsh
+        run: |
+          dotnet build tests/launch-bench/api-probe/ApiProbe.csproj -c Release -o "$env:RUNNER_TEMP/api-probe" --nologo -v:q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "API_PROBE_DLL=$env:RUNNER_TEMP/api-probe/RetroBat.Api.Tests.dll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Run host and guest with a local NES fixture
         shell: pwsh
         env:

@@ -87,7 +87,8 @@ def launch(root, rom, host, strict, sessions, frontend=None, core='fceumm'):
         descriptor = dict(version=1,sessionId=sid,system='nes',rom=str(rom),emulator='libretro',core=core,role=role,
                           ports=[slot],requireProxy=False,options=options)
         sessions.mkdir(parents=True, exist_ok=True)
-        (sessions/(sid+'.json')).write_text(json.dumps(descriptor), encoding='utf-8')
+        if frontend is None or not frontend.api_dll:
+            (sessions/(sid+'.json')).write_text(json.dumps(descriptor), encoding='utf-8')
         if frontend is not None:
             frontend.submit(sid, rom)
             return frontend.proc, sid
@@ -114,7 +115,11 @@ def http_json(route, body=None):
 
 
 class Frontend:
-    def __init__(self, root, rom):
+    def __init__(self, root, rom, evidence_dir):
+        self.api_dll=os.environ.get('API_PROBE_DLL')
+        self.api_proc=None
+        self.root=root
+        self.evidence_dir=evidence_dir
         station = root/'emulationstation'
         config = station/'.emulationstation'
         # Preserve the shipped NES emulator/core definitions. Only the explicit
@@ -164,7 +169,11 @@ class Frontend:
         self.body=dict(sessionId=sid,epoch=epoch,system='nes',path=path)
         self.submit_once('epoch-changed', dict(self.body,epoch='1'))
         self.submit_once('selection-changed',dict(self.body,path=path+'.other.nes'))
-        self.submit_once('')
+        if self.api_dll:
+            self.api_proc=subprocess.Popen(['dotnet',self.api_dll,str(self.root),str(rom),sid,str(self.evidence_dir)],
+                                           cwd=self.root,creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            self.submit_once('')
 
     def events(self):
         page=http_json(f"/events?epoch={self.body['epoch']}&after={self.after}")
@@ -189,6 +198,9 @@ class Frontend:
             return ev if any(x['event']=='frontend-restored' and x['args'][0]==str(start['sequence']) for x in ev) else None
         ev=wait_for(read_restored,'ES restored after host exit',[('ES',self.proc)],seconds=40)
         assert any(x['event']=='game-process-exited' and x['args'][0]==str(start['sequence']) and x['args'][-1]=='0' for x in ev)
+        accepted=[x for x in ev if x['event']=='command-result' and len(x['args'])==4
+                  and x['args'][1:]==['launch-session',self.body['sessionId'],'']]
+        assert len(accepted)==1, accepted
         self.submit_once('session-consumed')
         assert sum(x['event']=='game-launching' and x['args'][-1]==self.body['sessionId'] for x in self.events())==1
         (result/'frontend-events.json').write_text(json.dumps(ev,indent=2),encoding='utf-8')
@@ -207,6 +219,17 @@ def solo(root, rom, port):
     try:
         wait_for(lambda: 'nestopia_libretro' in read_log(root).lower(),'solo reopened with Nestopia',[('solo',proc)])
         assert 'You have joined as player' not in read_log(root)
+        # Loading the core precedes RetroArch's UDP command listener. Wait for
+        # real running content before asking it to quit.
+        def playing():
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+                sock.settimeout(.4)
+                sock.sendto(b'GET_STATUS\n',('127.0.0.1',port))
+                try:
+                    return b'PLAYING' in sock.recvfrom(2048)[0]
+                except (TimeoutError, ConnectionError):
+                    return False
+        wait_for(playing,'RetroArch reports playing in solo',[('solo',proc)],seconds=30)
         stop_ra(port)
         assert proc.wait(timeout=25)==0
     finally:
@@ -272,7 +295,7 @@ def main():
         exe=next(artifact.rglob('emulationstation.exe'))
         assert next(artifact.rglob('SHA256SUMS.txt')).read_text(encoding='utf-8-sig').split()[0]==fingerprint(exe)
         shutil.copy2(exe,host/'emulationstation/emulationstation.exe')
-        frontend=Frontend(host,rom1)
+        frontend=Frontend(host,rom1,result)
     settings=[root/'emulators/retroarch/retroarch.cfg' for root in (host,guest)]
     original=[fingerprint(path) for path in settings]
     h = g = None
@@ -280,7 +303,10 @@ def main():
         h,hid = launch(host,rom1,True,args.launcher_run,sessions,frontend=frontend)
         host_slot = re.compile(r'\[Netplay\].*?(?:You have joined as player|You have joined with input devices)\s+2\b',re.I)
         guest_slot = re.compile(r'\[Netplay\].*?BenchGuest.*?(?:as player|with input devices)\s+1\b.*?ping:',re.I)
-        wait_for(lambda:host_slot.search(read_log(host)), 'host joined P2', [('host',h)], seconds=70)
+        services=[('host',h)]
+        if frontend and frontend.api_proc:
+            services.append(('API production transport',frontend.api_proc))
+        wait_for(lambda:host_slot.search(read_log(host)), 'host joined P2', services, seconds=70)
         assert not guest_slot.search(read_log(host)), 'Guest reported before its launch'
         g,gid = launch(guest,rom2,False,args.launcher_run,sessions)
         wait_for(lambda:guest_slot.search(read_log(host)),'host observed guest on P1',[('host',h),('guest',g)], seconds=70)
@@ -307,6 +333,10 @@ def main():
                 assert report['sessionId']==sid and report['exitCode']==0
                 assert not (root/'emulators/retroarch'/('.launch-'+sid+'.cfg')).exists()
             assert original == [fingerprint(path) for path in settings], 'Shared RetroArch config changed'
+            if frontend and frontend.api_proc:
+                (result/'allow-api-cleanup').touch()
+                assert frontend.api_proc.wait(timeout=35)==0
+                assert (result/'api-success.json').exists()
             # Preserve the successful two-instance logs before reusing the guest installation.
             evidence(guest,result,'guest-netplay')
             fail,fid=launch(guest,rom2,False,True,sessions,core='benchmissingcore')
@@ -317,8 +347,10 @@ def main():
             solo(guest,rom2,55482)
             print('Strict host/guest config isolation, missing core rejection, and classic solo with Nestopia confirmed.')
         (result/'outcome.json').write_text(json.dumps({'hostPort':2,'guestPort':1,'core':'fceumm','romSha256':hashlib.sha256(test_cartridge()).hexdigest(),
-                     'transport':'strict' if args.launcher_run else 'classic'},indent=2),encoding='utf-8')
+                     'transport':('api-es' if frontend and frontend.api_dll else 'es' if frontend else 'launcher' if args.launcher_run else 'classic')},indent=2),encoding='utf-8')
     finally:
+        if frontend and frontend.api_proc and frontend.api_proc.poll() is None:
+            frontend.api_proc.terminate()
         for root,proc in [(host,frontend.proc if frontend else h),(guest,g)]:
             if proc is not None and proc.poll() is None:
                 subprocess.run(['taskkill','/pid',str(proc.pid),'/T','/F'],capture_output=True)
