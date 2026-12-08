@@ -10,7 +10,14 @@ permissions:
 jobs:
   netplay:
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [classic, launcher, frontend]
+    env:
+      LAUNCHER_RUN: ${{ matrix.route != 'classic' && '48005053047' || '' }}
+      ES_RUN: ${{ matrix.route == 'frontend' && '48004599222' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,12 +29,16 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python tests/launch-bench/pair.py "$env:RUNNER_TEMP/launch-bench"
+        run: |
+          $pairArgs = @("tests/launch-bench/pair.py", "$env:RUNNER_TEMP/launch-bench")
+          if ($env:LAUNCHER_RUN) { $pairArgs += @("--launcher-run", $env:LAUNCHER_RUN) }
+          if ($env:ES_RUN) { $pairArgs += @("--es-run", $env:ES_RUN) }
+          python @pairArgs
       - name: Windows bench evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: local-netplay-evidence
+          name: netplay-${{ matrix.route }}-evidence
           path: ${{ runner.temp }}/launch-bench/evidence
           if-no-files-found: ignore
           retention-days: 7

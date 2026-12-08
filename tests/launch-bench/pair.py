@@ -1,6 +1,7 @@
 """Run an offline host/P2 and guest/P1 on two throwaway RetroBat directories."""
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,6 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -73,7 +73,7 @@ def prepare(root, command_port):
     return rom
 
 
-def launch(root, rom, host, strict, sessions):
+def launch(root, rom, host, strict, sessions, frontend=None, core='fceumm'):
     role, slot = ('host', 2) if host else ('client', 1)
     options = {'netplay.nickname':'BenchHost' if host else 'BenchGuest'}
     if host:
@@ -81,13 +81,16 @@ def launch(root, rom, host, strict, sessions):
     else:
         options.update({'netplayip':'127.0.0.1','netplayport':'55435'})
     station = root/'emulationstation'
-    args = [str(station/'emulatorLauncher.exe'),'-system','nes','-emulator','libretro','-core','fceumm','-rom',str(rom)]
+    args = [str(station/'emulatorLauncher.exe'),'-system','nes','-emulator','libretro','-core','nestopia' if strict else 'fceumm','-rom',str(rom)]
     if strict:
         sid = uuid.uuid4().hex
-        descriptor = dict(version=1,sessionId=sid,system='nes',rom=str(rom),emulator='libretro',core='fceumm',role=role,
+        descriptor = dict(version=1,sessionId=sid,system='nes',rom=str(rom),emulator='libretro',core=core,role=role,
                           ports=[slot],requireProxy=False,options=options)
         sessions.mkdir(parents=True, exist_ok=True)
         (sessions/(sid+'.json')).write_text(json.dumps(descriptor), encoding='utf-8')
+        if frontend is not None:
+            frontend.submit(sid, rom)
+            return frontend.proc, sid
         args.extend(['-launchsession', sid])
     else:
         sid = None
@@ -95,6 +98,120 @@ def launch(root, rom, host, strict, sessions):
         for key, value in options.items():
             args.extend(['-'+key,value])
     return subprocess.Popen(args,cwd=station), sid
+
+
+def http_json(route, body=None):
+    conn = http.client.HTTPConnection('127.0.0.1', 1234, timeout=4)
+    try:
+        conn.request('GET' if body is None else 'POST', route,
+                     None if body is None else json.dumps(body), {'Content-Type': 'application/json'})
+        response = conn.getresponse()
+        data = response.read()
+        assert response.status == (200 if body is None else 202), (route, response.status, data)
+        return json.loads(data) if data else {}
+    finally:
+        conn.close()
+
+
+class Frontend:
+    def __init__(self, root, rom):
+        station = root/'emulationstation'
+        config = station/'.emulationstation'
+        # Preserve the shipped NES emulator/core definitions. Only the explicit
+        # path and command differ between the two temporary installations.
+        systems = ET.parse(config/'es_systems.cfg')
+        nes = next(x for x in systems.getroot().findall('system') if x.findtext('name')=='nes')
+        for other in list(systems.getroot()):
+            if other is not nes:
+                systems.getroot().remove(other)
+        nes.find('path').text = rom.parent.as_posix()
+        nes.find('command').text = ('"%HOME%/emulatorLauncher.exe" '
+            '-system %SYSTEM% -emulator libretro -core nestopia -rom %ROM% %CONTROLLERSCONFIG%')
+        systems.write(config/'es_systems.cfg',encoding='utf-8',xml_declaration=True)
+        games=ET.Element('gameList')
+        game=ET.SubElement(games,'game')
+        ET.SubElement(game,'path').text='./'+rom.name
+        ET.SubElement(game,'name').text='Pair'
+        ET.ElementTree(games).write(rom.parent/'gamelist.xml',encoding='utf-8',xml_declaration=True)
+        cfg=config/'es_settings.cfg'
+        tree=ET.parse(cfg)
+        for typ,name,value in [('bool','ExternalFrontendApi','true'),('bool','StartupOnGameList','true'),
+                           ('bool','audio.bgmusic','false'),('bool','CheckBiosesAtLaunch','false'),('bool','PublicWebAccess','false'),('int','ScreenSaverTime','0'),
+                           ('string','StartupSystem','nes'),('string','GamelistViewStyle','basic'),
+                           ('string','TransitionStyle','instant')]:
+            for existing in list(tree.getroot()):
+                if existing.get('name')==name: tree.getroot().remove(existing)
+            ET.SubElement(tree.getroot(),typ,name=name,value=value)
+        tree.write(cfg,encoding='utf-8',xml_declaration=True)
+        self.proc=subprocess.Popen([str(station/'emulationstation.exe'),'--home',str(station),
+            '--windowed','--resolution','640','480','--gamelist-only','--no-splash'],cwd=station,env={**os.environ,'GALLIUM_DRIVER':'llvmpipe'})
+        self.body=None
+
+    def submit(self, sid, rom):
+        def selected():
+            try:
+                journal=http_json('/events')
+            except (ConnectionError, TimeoutError):
+                return False
+            pick=journal.get('state',{}).get('selection') or {}
+            args=pick.get('args',[])
+            ready=(journal.get('state',{}).get('availability') or {}).get('event')=='frontend-ready'
+            if ready and len(args)==5 and args[0]=='gamelist' and args[3]=='nes' and Path(args[4])==rom:
+                return journal['epoch'],args[4],journal['latest']
+        epoch,path,self.after=wait_for(selected,'ES stable NES selection',[('ES',self.proc)],seconds=55)
+        caps=http_json('/caps')
+        assert caps.get('LaunchSession')==1 and caps.get('Events')==2, caps
+        self.body=dict(sessionId=sid,epoch=epoch,system='nes',path=path)
+        self.submit_once('epoch-changed', dict(self.body,epoch='1'))
+        self.submit_once('selection-changed',dict(self.body,path=path+'.other.nes'))
+        self.submit_once('')
+
+    def events(self):
+        page=http_json(f"/events?epoch={self.body['epoch']}&after={self.after}")
+        assert not page['reset'] and page['epoch']==self.body['epoch'], page
+        return page['events']
+
+    def submit_once(self, expected, payload=None):
+        request=http_json('/launch-session',payload or self.body)['requestId']
+        def completed():
+            rows=self.events()
+            row=next((x for x in rows if x['event']=='command-result' and x['args'][:3]==
+                      [str(request),'launch-session',self.body['sessionId']]),None)
+            if row: assert row['args'][3]==expected,(row,expected)
+            return row
+        wait_for(completed,'ES launch command result',[('ES',self.proc)])
+
+    def restored(self, result):
+        rows=self.events()
+        start=next(x for x in rows if x['event']=='game-launching' and x['args'][-1]==self.body['sessionId'])
+        def read_restored():
+            ev=self.events()
+            return ev if any(x['event']=='frontend-restored' and x['args'][0]==str(start['sequence']) for x in ev) else None
+        ev=wait_for(read_restored,'ES restored after host exit',[('ES',self.proc)],seconds=40)
+        assert any(x['event']=='game-process-exited' and x['args'][0]==str(start['sequence']) and x['args'][-1]=='0' for x in ev)
+        self.submit_once('session-consumed')
+        assert sum(x['event']=='game-launching' and x['args'][-1]==self.body['sessionId'] for x in self.events())==1
+        (result/'frontend-events.json').write_text(json.dumps(ev,indent=2),encoding='utf-8')
+
+
+def fingerprint(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def solo(root, rom, port):
+    station=root/'emulationstation'
+    old=station/'.emulationstation/es_launch_stdout.log'
+    old.unlink(missing_ok=True)
+    proc=subprocess.Popen([str(station/'emulatorLauncher.exe'),'-system','nes','-emulator','libretro',
+        '-core','nestopia','-rom',str(rom)],cwd=station)
+    try:
+        wait_for(lambda: 'nestopia_libretro' in read_log(root).lower(),'solo reopened with Nestopia',[('solo',proc)])
+        assert 'You have joined as player' not in read_log(root)
+        stop_ra(port)
+        assert proc.wait(timeout=25)==0
+    finally:
+        if proc.poll() is None:
+            subprocess.run(['taskkill','/pid',str(proc.pid),'/T','/F'],capture_output=True)
 
 
 def stop_ra(port):
@@ -105,20 +222,35 @@ def stop_ra(port):
 def evidence(root, dest, name):
     logs = list((root/'emulationstation/.emulationstation').glob('*.log'))
     logs += list((root/'emulationstation').glob('*.log'))
+    logs += list((root/'emulationstation/.emulationstation').glob('es_log.txt'))
     for log in logs:
         try:
             tail = log.read_text(errors='replace')[-60000:]
             (dest/(name+'-'+log.name)).write_text(tail, encoding='utf-8')
-            if 'stdout' in log.name:
+            if 'stdout' in log.name or log.name=='es_log.txt':
                 print(name, '\n'.join(l for l in tail.splitlines() if re.search('error|fail|Netplay|Driver',l,re.I))[-4000:])
         except OSError:
             pass
+
+
+def get_build(repo, run, name, dest):
+    deadline=time.monotonic()+720
+    while time.monotonic()<deadline:
+        info=subprocess.check_output(['gh','run','view',str(run),'--repo',repo,'--json','status,conclusion'],text=True)
+        state=json.loads(info)
+        if state['status']=='completed':
+            assert state['conclusion']=='success', (repo,run,state)
+            subprocess.run(['gh','run','download',str(run),'--repo',repo,'--name',name,'--dir',str(dest)],check=True)
+            return
+        time.sleep(15)
+    raise RuntimeError(f'{repo} build {run} has not completed')
 
 
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('root', type=Path)
     p.add_argument('--launcher-run', type=int)
+    p.add_argument('--es-run', type=int)
     args=p.parse_args()
     bench = args.root.resolve()
     result = bench/'evidence'
@@ -126,17 +258,26 @@ def main():
     host, guest = bench/'host',bench/'guest'
     if args.launcher_run:
         artifact=bench/'launcher-build'
-        subprocess.run(['gh','run','download',str(args.launcher_run),'--repo','Nelfe80/emulatorlauncher','--name',
-            'emulatorLauncher-windows','--dir',str(artifact)],check=True)
+        get_build('Nelfe80/emulatorlauncher',args.launcher_run,'emulatorLauncher-windows',artifact)
         for filename in ['emulatorLauncher.exe','EmulatorLauncher.Common.dll','emulatorLauncher.session-v1.sha256']:
             src=next(artifact.rglob(filename))
             shutil.copy2(src,host/'emulationstation'/filename)
     shutil.copytree(host,guest)
     rom1,rom2 = prepare(host,55481),prepare(guest,55482)
     sessions=Path(os.environ['LOCALAPPDATA'])/'RetroBat/launch-sessions'
+    frontend=None
+    if args.es_run:
+        artifact=bench/'frontend-build'
+        get_build('Nelfe80/emulationstation',args.es_run,'EmulationStation-native-frontend-integration-Windows-x64',artifact)
+        exe=next(artifact.rglob('emulationstation.exe'))
+        assert next(artifact.rglob('SHA256SUMS.txt')).read_text(encoding='utf-8-sig').split()[0]==fingerprint(exe)
+        shutil.copy2(exe,host/'emulationstation/emulationstation.exe')
+        frontend=Frontend(host,rom1)
+    settings=[root/'emulators/retroarch/retroarch.cfg' for root in (host,guest)]
+    original=[fingerprint(path) for path in settings]
     h = g = None
     try:
-        h,hid = launch(host,rom1,True,args.launcher_run,sessions)
+        h,hid = launch(host,rom1,True,args.launcher_run,sessions,frontend=frontend)
         host_slot = re.compile(r'\[Netplay\].*?(?:You have joined as player|You have joined with input devices)\s+2\b',re.I)
         guest_slot = re.compile(r'\[Netplay\].*?BenchGuest.*?(?:as player|with input devices)\s+1\b.*?ping:',re.I)
         wait_for(lambda:host_slot.search(read_log(host)), 'host joined P2', [('host',h)], seconds=70)
@@ -146,17 +287,39 @@ def main():
         for root,sid,proc in [(host,hid,h),(guest,gid,g)]:
             if sid:
                 receipt = json.loads((sessions/(sid+'.started.json')).read_text(encoding='utf-8-sig'))
-                assert receipt['launcherPid']==proc.pid and receipt['sessionId']==sid
+                assert receipt['sessionId']==sid and receipt['core']=='fceumm'
+                assert receipt['role']==('host' if root==host else 'client') and receipt['ports']==([2] if root==host else [1])
+                if root!=host or frontend is None:
+                    assert receipt['launcherPid']==proc.pid
+                assert fingerprint(root/'emulators/retroarch'/('.launch-'+sid+'.cfg'))
             assert 'fceumm_libretro' in read_log(root).lower(), f'Core not observed on {root.name}'
         print('Host P2 and Guest P1 confirmed by RetroArch on localhost.')
         stop_ra(55482)
         assert g.wait(timeout=25)==0
         stop_ra(55481)
-        assert h.wait(timeout=25)==0
+        if frontend:
+            frontend.restored(result)
+        else:
+            assert h.wait(timeout=25)==0
+        if args.launcher_run:
+            for root,sid in [(host,hid),(guest,gid)]:
+                report=json.loads((sessions/(sid+'.finished.json')).read_text(encoding='utf-8-sig'))
+                assert report['sessionId']==sid and report['exitCode']==0
+                assert not (root/'emulators/retroarch'/('.launch-'+sid+'.cfg')).exists()
+            assert original == [fingerprint(path) for path in settings], 'Shared RetroArch config changed'
+            # Preserve the successful two-instance logs before reusing the guest installation.
+            evidence(guest,result,'guest-netplay')
+            fail,fid=launch(guest,rom2,False,True,sessions,core='benchmissingcore')
+            assert fail.wait(timeout=30)!=0, 'Missing core was substituted'
+            failed=json.loads((sessions/(fid+'.finished.json')).read_text(encoding='utf-8-sig'))
+            assert failed['exitCode']!=0 and not (sessions/(fid+'.started.json')).exists()
+            assert original == [fingerprint(path) for path in settings]
+            solo(guest,rom2,55482)
+            print('Strict host/guest config isolation, missing core rejection, and classic solo with Nestopia confirmed.')
         (result/'outcome.json').write_text(json.dumps({'hostPort':2,'guestPort':1,'core':'fceumm','romSha256':hashlib.sha256(test_cartridge()).hexdigest(),
                      'transport':'strict' if args.launcher_run else 'classic'},indent=2),encoding='utf-8')
     finally:
-        for root,proc in [(host,h),(guest,g)]:
+        for root,proc in [(host,frontend.proc if frontend else h),(guest,g)]:
             if proc is not None and proc.poll() is None:
                 subprocess.run(['taskkill','/pid',str(proc.pid),'/T','/F'],capture_output=True)
             evidence(root,result,root.name)
