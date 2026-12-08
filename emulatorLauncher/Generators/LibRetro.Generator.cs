@@ -73,6 +73,8 @@ namespace EmulatorLauncher.Libretro
             if (string.IsNullOrEmpty(RetroarchPath))
                 return null;
 
+            LaunchSession.RecoverConfigs(RetroarchPath);
+
             string subCore = null;
             string romName = Path.GetFileNameWithoutExtension(rom);
             List<string> commandArray = new List<string>();

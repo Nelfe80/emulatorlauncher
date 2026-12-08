@@ -50,22 +50,28 @@ try {
         if ($settings.get_Item('core') -ne 'testcore' -or $settings.get_Item('netplaymode') -ne $role -or
             $settings.get_Item('netplay_custom_slot') -ne '2_12') { throw 'A required setting was lost' }
         $validate = $type.GetMethod('CheckCore',$instance)
-        Check-Failure { $validate.Invoke($s,@('other',$real,$real)) }
-        Check-Failure { $validate.Invoke($s,@('testcore',$real,$real)) }
+        Check-Failure { $validate.Invoke($s,[string[]]@('other',$real,$real)) }
+        Check-Failure { $validate.Invoke($s,[string[]]@('testcore',$real,$real)) }
         $proxy = Join-Path $tmp 'proxy.dll'
         [IO.File]::WriteAllText($proxy,'proxy fixture')
-        $validate.Invoke($s,@('testcore',$real,$proxy))
+        $validate.Invoke($s,[string[]]@('testcore',$real,$proxy))
         $config = [Activator]::CreateInstance($configType)
         $config.set_Item('rewind_enable','true')
         $config.set_Item('netplay_request_device_p9','true')
-        $private = $type.GetMethod('SaveConfig',$instance).Invoke($s,@($config,$tmp))
+        $private = $type.GetMethod('SaveConfig',$instance).Invoke($s,[object[]]@($config,$tmp.PSObject.BaseObject))
         if ($config.get_Item('rewind_enable') -ne 'false' -or $config.get_Item('netplay_request_device_p9') -ne 'false' -or
             $config.get_Item('netplay_request_device_p12') -ne 'true' -or !(Test-Path $private)) { throw 'Invalid private config' }
+        $recover = $type.GetMethod('RecoverConfigs',[Reflection.BindingFlags]'Static,NonPublic')
+        $orphan = Join-Path $tmp ('.launch-' + [guid]::NewGuid().ToString('N') + '.cfg')
+        [IO.File]::WriteAllText($orphan,'orphan')
+        [IO.File]::WriteAllText("$orphan.owner",'')
+        $recover.Invoke($null,[string[]]@($tmp))
+        if ((Test-Path $orphan) -or (Test-Path "$orphan.owner") -or !(Test-Path $private)) { throw 'Incorrect orphan recovery' }
         $type.GetMethod('Starting',$instance).Invoke($s,$null)
         $receipt = Get-Content "$prefix.started.json" -Raw | ConvertFrom-Json
         if ($receipt.launcherPid -ne $PID -or $receipt.sessionId -ne $id -or $receipt.role -ne $role) { throw 'Incorrect receipt' }
         $type.GetMethod('Finish',$instance).Invoke($s,$null)
-        if ((Test-Path $private) -or !(Test-Path "$prefix.finished.json") -or [IO.File]::ReadAllText($base) -ne 'original') { throw 'Unexpected state after session' }
+        if ((Test-Path $private) -or (Test-Path "$private.owner") -or !(Test-Path "$prefix.finished.json") -or [IO.File]::ReadAllText($base) -ne 'original') { throw 'Unexpected state after session' }
     }
     foreach ($scenario in @('expired','malformed','unknown-option')) {
         $id = [Guid]::NewGuid().ToString('N')
@@ -79,6 +85,9 @@ try {
         $proc = Start-Process $exe -ArgumentList "-launchsession $id" -PassThru -Wait
         if ($proc.ExitCode -eq 0 -or (Test-Path "$prefix.started.json") -or !(Test-Path "$prefix.finished.json")) { throw "Failed closed: $scenario" }
     }
+} catch {
+    Write-Host $_.ScriptStackTrace
+    throw
 } finally {
     Remove-Item -LiteralPath $tmp -Force -Recurse
     foreach ($id in $ids) { Get-ChildItem -LiteralPath $root -Filter "$id.*" | Remove-Item -Force }

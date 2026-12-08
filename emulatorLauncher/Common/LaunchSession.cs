@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using EmulatorLauncher.Common;
@@ -27,6 +29,7 @@ namespace EmulatorLauncher
         private bool _claimed;
         private bool _started;
         private string _privateConfig;
+        private FileStream _configOwner;
         internal readonly string Id;
         internal string Core { get; private set; }
         internal string SystemName { get; private set; }
@@ -96,9 +99,11 @@ namespace EmulatorLauncher
             Core = Text(data, "core");
             Rom = Text(data, "rom");
             Role = Text(data, "role");
-            if (Text(data, "emulator") != "libretro" || !NamePattern.IsMatch(SystemName) || !NamePattern.IsMatch(Core) ||
-                (Role != "host" && Role != "client") || data["requireProxy"] == null || data["requireProxy"].Type != JTokenType.Boolean)
-                throw new InvalidDataException("Invalid system, ROM, core or netplay role.");
+            if (Text(data, "emulator") != "libretro" || !NamePattern.IsMatch(SystemName) || !NamePattern.IsMatch(Core))
+                throw new InvalidDataException("Invalid system, core or emulator.");
+            if (Role != "host" && Role != "client") throw new InvalidDataException("Unsupported role.");
+            if (data["requireProxy"] == null || data["requireProxy"].Type != JTokenType.Boolean)
+                throw new InvalidDataException("Invalid core proxy requirement.");
             // Path.GetFullPath also expands existing 8.3 names on .NET Framework.
             string root = Path.GetPathRoot(Rom);
             if (string.IsNullOrEmpty(root) || root.Length < 3 || !Path.IsPathRooted(Rom))
@@ -179,7 +184,15 @@ namespace EmulatorLauncher
         {
             // Keep the normal base for relative RetroArch paths. Never save a strict config over retroarch.cfg.
             string path = Path.Combine(retroarchDirectory, ".launch-" + Id + ".cfg");
-            using (new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            _configOwner = new FileStream(path + ".owner", FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            // The base folder may be shared. Create the file with a user-only ACL before writing session credentials.
+            using (WindowsIdentity user = WindowsIdentity.GetCurrent())
+            {
+                var permissions = new FileSecurity();
+                permissions.SetAccessRuleProtection(true, false);
+                permissions.AddAccessRule(new FileSystemAccessRule(user.User, FileSystemRights.FullControl, AccessControlType.Allow));
+                using (new FileStream(path, FileMode.CreateNew, FileSystemRights.Write, FileShare.None, 4096, FileOptions.None, permissions)) { }
+            }
             _privateConfig = path;
             config["config_save_on_exit"] = "false";
             config["auto_overrides_enable"] = "false";
@@ -197,6 +210,30 @@ namespace EmulatorLauncher
             if (_options.ContainsKey("fastforward_ratio")) config["fastforward_ratio"] = _options["fastforward_ratio"];
             config.Save(path, true);
             return path;
+        }
+
+        // If a launcher is terminated, Windows releases its owner handle. The next libretro launch can
+        // safely reap that private config without touching any live session or a user's retroarch.cfg.
+        internal static void RecoverConfigs(string directory)
+        {
+            try
+            {
+                foreach (string owner in Directory.GetFiles(directory, ".launch-*.cfg.owner"))
+                {
+                    if (!Regex.IsMatch(Path.GetFileName(owner), @"\A\.launch-[0-9a-f]{32}\.cfg\.owner\z")) continue;
+                    try
+                    {
+                        using (new FileStream(owner, FileMode.Open, FileAccess.Write, FileShare.None))
+                            File.Delete(owner.Substring(0, owner.Length - ".owner".Length));
+                        File.Delete(owner);
+                    }
+                    catch (IOException) { } // In use by another session.
+                    catch (UnauthorizedAccessException) { } // Another Windows user owns the config.
+                }
+            }
+            catch (DirectoryNotFoundException) { }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         private JObject ProcessIdentity()
@@ -233,6 +270,12 @@ namespace EmulatorLauncher
             try { if (_privateConfig != null) File.Delete(_privateConfig); }
             finally
             {
+                if (_configOwner != null)
+                {
+                    string owner = _configOwner.Name;
+                    _configOwner.Dispose();
+                    if (_privateConfig == null || !File.Exists(_privateConfig)) File.Delete(owner);
+                }
                 if (!_started && Environment.ExitCode == 0) Environment.ExitCode = (int)ExitCodes.CustomError;
                 var receipt = ProcessIdentity();
                 receipt["exitCode"] = Environment.ExitCode;
