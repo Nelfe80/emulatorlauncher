@@ -90,7 +90,7 @@ def launch(root, rom, host, strict, sessions, frontend=None, core='fceumm'):
         if frontend is None or not frontend.api_dll:
             (sessions/(sid+'.json')).write_text(json.dumps(descriptor), encoding='utf-8')
         if frontend is not None:
-            frontend.submit(sid, rom)
+            frontend.submit(sid, rom, role)
             return frontend.proc, sid
         args.extend(['-launchsession', sid])
     else:
@@ -152,7 +152,7 @@ class Frontend:
             '--windowed','--resolution','640','480','--gamelist-only','--no-splash'],cwd=station,env={**os.environ,'GALLIUM_DRIVER':'llvmpipe'})
         self.body=None
 
-    def submit(self, sid, rom):
+    def submit(self, sid, rom, role):
         def selected():
             try:
                 journal=http_json('/events')
@@ -170,7 +170,7 @@ class Frontend:
         self.submit_once('epoch-changed', dict(self.body,epoch='1'))
         self.submit_once('selection-changed',dict(self.body,path=path+'.other.nes'))
         if self.api_dll:
-            self.api_proc=subprocess.Popen(['dotnet',self.api_dll,str(self.root),str(rom),sid,str(self.evidence_dir)],
+            self.api_proc=subprocess.Popen(['dotnet',self.api_dll,str(self.root),str(rom),sid,str(self.evidence_dir),role],
                                            cwd=self.root,creationflags=subprocess.CREATE_NO_WINDOW)
         else:
             self.submit_once('')
@@ -289,17 +289,19 @@ def main():
     rom1,rom2 = prepare(host,55481),prepare(guest,55482)
     sessions=Path(os.environ['LOCALAPPDATA'])/'RetroBat/launch-sessions'
     frontend=None
+    frontend_root=guest if os.environ.get('FRONTEND_ROLE')=='client' else host
     if args.es_run:
         artifact=bench/'frontend-build'
         get_build('Nelfe80/emulationstation',args.es_run,'EmulationStation-native-frontend-integration-Windows-x64',artifact)
         exe=next(artifact.rglob('emulationstation.exe'))
         assert next(artifact.rglob('SHA256SUMS.txt')).read_text(encoding='utf-8-sig').split()[0]==fingerprint(exe)
-        shutil.copy2(exe,host/'emulationstation/emulationstation.exe')
-        frontend=Frontend(host,rom1,result)
+        shutil.copy2(exe,frontend_root/'emulationstation/emulationstation.exe')
     settings=[root/'emulators/retroarch/retroarch.cfg' for root in (host,guest)]
     original=[fingerprint(path) for path in settings]
     h = g = None
     try:
+        if args.es_run and frontend_root==host:
+            frontend=Frontend(host,rom1,result)
         h,hid = launch(host,rom1,True,args.launcher_run,sessions,frontend=frontend)
         host_slot = re.compile(r'\[Netplay\].*?(?:You have joined as player|You have joined with input devices)\s+2\b',re.I)
         guest_slot = re.compile(r'\[Netplay\].*?BenchGuest.*?(?:as player|with input devices)\s+1\b.*?ping:',re.I)
@@ -308,22 +310,27 @@ def main():
             services.append(('API production transport',frontend.api_proc))
         wait_for(lambda:host_slot.search(read_log(host)), 'host joined P2', services, seconds=70)
         assert not guest_slot.search(read_log(host)), 'Guest reported before its launch'
-        g,gid = launch(guest,rom2,False,args.launcher_run,sessions)
+        if args.es_run and frontend_root==guest:
+            frontend=Frontend(guest,rom2,result)
+        g,gid = launch(guest,rom2,False,args.launcher_run,sessions,frontend if frontend_root==guest else None)
         wait_for(lambda:guest_slot.search(read_log(host)),'host observed guest on P1',[('host',h),('guest',g)], seconds=70)
         for root,sid,proc in [(host,hid,h),(guest,gid,g)]:
             if sid:
                 receipt = json.loads((sessions/(sid+'.started.json')).read_text(encoding='utf-8-sig'))
                 assert receipt['sessionId']==sid and receipt['core']=='fceumm'
                 assert receipt['role']==('host' if root==host else 'client') and receipt['ports']==([2] if root==host else [1])
-                if root!=host or frontend is None:
+                if frontend is None or root!=frontend_root:
                     assert receipt['launcherPid']==proc.pid
                 assert fingerprint(root/'emulators/retroarch'/('.launch-'+sid+'.cfg'))
             assert 'fceumm_libretro' in read_log(root).lower(), f'Core not observed on {root.name}'
         print('Host P2 and Guest P1 confirmed by RetroArch on localhost.')
         stop_ra(55482)
-        assert g.wait(timeout=25)==0
+        if frontend and frontend_root==guest:
+            frontend.restored(result)
+        else:
+            assert g.wait(timeout=25)==0
         stop_ra(55481)
-        if frontend:
+        if frontend and frontend_root==host:
             frontend.restored(result)
         else:
             assert h.wait(timeout=25)==0
@@ -351,7 +358,9 @@ def main():
     finally:
         if frontend and frontend.api_proc and frontend.api_proc.poll() is None:
             frontend.api_proc.terminate()
-        for root,proc in [(host,frontend.proc if frontend else h),(guest,g)]:
+        for root,proc in [(host,h),(guest,g)]:
+            if frontend and root==frontend_root:
+                proc=frontend.proc
             if proc is not None and proc.poll() is None:
                 subprocess.run(['taskkill','/pid',str(proc.pid),'/T','/F'],capture_output=True)
             evidence(root,result,root.name)

@@ -14,10 +14,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        route: [classic, launcher, frontend, api]
+        route: [classic, launcher, frontend, api-host, api-guest]
     env:
+      FRONTEND_ROLE: ${{ matrix.route == 'api-guest' && 'client' || 'host' }}
       LAUNCHER_RUN: ${{ matrix.route != 'classic' && '48005364988' || '' }}
-      ES_RUN: ${{ (matrix.route == 'frontend' || matrix.route == 'api') && '48004599222' || '' }}
+      ES_RUN: ${{ (matrix.route == 'frontend' || startsWith(matrix.route, 'api-')) && '48004599222' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,15 +27,15 @@ jobs:
         shell: pwsh
         run: ./tests/launch-bench/install.ps1
       - name: Check out the paired API source
-        if: matrix.route == 'api'
+        if: startsWith(matrix.route, 'api-')
         uses: actions/checkout@v4
         with:
           repository: Nelfe80/RetroBat-APIExpose
-          ref: 8de9d3f2b418e1ccbfd566d84dfb18fb25d532b1
+          ref: c7d898333f22c4de1514b86cc3c96aa804a38e49
           path: api-source
           persist-credentials: false
       - name: Build the probe against the production API transport
-        if: matrix.route == 'api'
+        if: startsWith(matrix.route, 'api-')
         shell: pwsh
         run: |
           dotnet build tests/launch-bench/api-probe/ApiProbe.csproj -c Release -o "$env:RUNNER_TEMP/api-probe" --nologo -v:q
