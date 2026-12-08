@@ -227,6 +227,8 @@ namespace EmulatorLauncher.Libretro
 
         public override int RunAndWait(ProcessStartInfo path)
         {
+            // A strict session needs a real child exit code, including on a failed Process.Start.
+            if (Program.Session != null) RawExitCode = -1;
             int ret = base.RunAndWait(path);
             bool generic = false;
 
@@ -251,6 +253,7 @@ namespace EmulatorLauncher.Libretro
                 }
             }
 
+            if (Program.Session != null && RawExitCode != 0) return RawExitCode;
             return ret;
         }
 

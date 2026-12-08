@@ -97,9 +97,13 @@ namespace EmulatorLauncher
             Rom = Text(data, "rom");
             Role = Text(data, "role");
             if (Text(data, "emulator") != "libretro" || !NamePattern.IsMatch(SystemName) || !NamePattern.IsMatch(Core) ||
-                !Path.IsPathRooted(Rom) || !string.Equals(Path.GetFullPath(Rom), Rom, StringComparison.OrdinalIgnoreCase) ||
                 (Role != "host" && Role != "client") || data["requireProxy"] == null || data["requireProxy"].Type != JTokenType.Boolean)
                 throw new InvalidDataException("Invalid system, ROM, core or netplay role.");
+            // Path.GetFullPath also expands existing 8.3 names on .NET Framework.
+            string root = Path.GetPathRoot(Rom);
+            if (string.IsNullOrEmpty(root) || root.Length < 3 || !Path.IsPathRooted(Rom))
+                throw new InvalidDataException("The session ROM must use a fully qualified path.");
+            Rom = Path.GetFullPath(Rom);
             RequireProxy = (bool)data["requireProxy"];
             var ports = data["ports"] as JArray;
             if (ports == null || ports.Count == 0 || ports.Count > 16 || ports.Any(p => p.Type != JTokenType.Integer || (long)p < 1 || (long)p > 16))
@@ -179,6 +183,9 @@ namespace EmulatorLauncher
             _privateConfig = path;
             config["config_save_on_exit"] = "false";
             config["auto_overrides_enable"] = "false";
+            // A local spectator preference and the classic private-room relay default cannot change a required role or transport.
+            config["netplay_start_as_spectator"] = "false";
+            config["netplay_use_mitm_server"] = _options.ContainsKey("netplay.relay") ? "true" : "false";
             config["netplay_public_announce"] = Role == "host" ? _options["netplay_public_announce"] : "false";
             for (int i = 1; i <= 16; i++) config["netplay_request_device_p" + i] = Ports.Contains(i) ? "true" : "false";
             if (_options.ContainsKey("OnScreenMsg")) config["video_font_enable"] = _options["OnScreenMsg"] == "1" ? "true" : "false";
