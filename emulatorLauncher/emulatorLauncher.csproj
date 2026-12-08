@@ -125,6 +125,7 @@
   <ItemGroup>
     <Compile Include="Common\Guitars.cs" />
     <Compile Include="Common\Launchdiagnostics.cs" />
+    <Compile Include="Common\LaunchSession.cs" />
     <Compile Include="Common\ScreenTools.cs" />
     <Compile Include="ControlCenter\ControlButton.cs">
       <SubType>Component</SubType>

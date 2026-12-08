@@ -48,6 +48,7 @@ namespace EmulatorLauncher.Libretro
         private static bool _noCoreRemap = false;
         private string _video_driver;
         private string _dosBoxTempRom;
+        private string _sessionConfig;
         private bool _bias = true;
         private bool _overrideAspect = false;
         private bool _ps5RumbleEnvSet = false;
@@ -85,6 +86,14 @@ namespace EmulatorLauncher.Libretro
 
             // Core override Management
             core = DetectBestCore(system, emulator, core, subCore, rom);
+            if (Program.Session != null)
+            {
+                Program.Session.CheckCore(core, Path.Combine(RetroarchCorePath, core + "_libretro.dll"), GetCoreFileToLoad(core));
+                if (coreNoNetplay.Contains(core))
+                    throw new InvalidDataException("The required core does not support netplay.");
+                if (!string.IsNullOrEmpty(SystemConfig["netplaysession"]) && !IsVersionAtLeast(new Version(1, 17, 0, 0)))
+                    throw new InvalidDataException("The installed RetroArch does not support the required relay session.");
+            }
             string subSystem = SubSystem.GetSubSystem(core, system);
             SystemConfig["subsystem_id"] = subSystem ?? "";
 
@@ -100,7 +109,7 @@ namespace EmulatorLauncher.Libretro
                 SimpleLogger.Instance.Error("[LibretroGenerator] Core was not provided");
                 return null;
             }
-            else
+            else if (Program.Session == null)
                 CheckCoreAndUpdateIfNeeded(core);
 
             // Get target rom
@@ -152,6 +161,11 @@ namespace EmulatorLauncher.Libretro
 
             // Core file passed to RetroArch : retroarch\cores, or a proxy core in retroarch\core_proxy
             string coreFile = GetCoreFileToLoad(core);
+            if (Program.Session != null)
+            {
+                Program.Session.CheckCore(core, Path.Combine(RetroarchCorePath, core + "_libretro.dll"), coreFile);
+                logCommand += "--config \"" + _sessionConfig + "\" ";
+            }
 
             // manage MESS systems (MAME core)
             MessSystem messSystem = core == "mame" ? MessSystem.GetMessSystem(system, subCore) : null;
@@ -1637,7 +1651,13 @@ namespace EmulatorLauncher.Libretro
                 if (user_config.Name.StartsWith("retroarch."))
                     retroarchConfig[user_config.Name.Substring("retroarch.".Length)] = user_config.Value;
 
-            if (retroarchConfig.IsDirty)
+            if (Program.Session != null)
+            {
+                // The session's network role and devices also take precedence over per-game retroarch.* overrides.
+                ConfigureNetPlay(retroarchConfig, core);
+                _sessionConfig = Program.Session.SaveConfig(retroarchConfig, RetroarchPath);
+            }
+            else if (retroarchConfig.IsDirty)
                 retroarchConfig.Save(Path.Combine(RetroarchPath, "retroarch.cfg"), true);
         }
 

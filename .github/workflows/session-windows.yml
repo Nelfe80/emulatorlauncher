@@ -23,10 +23,20 @@ jobs:
         shell: pwsh
         run: |
           & "$env:WINDIR\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File tests/netplay-devices.ps1 -Launcher emulatorLauncher/bin/Release/emulatorLauncher.exe
+      - name: Check one-shot manifests and isolation
+        shell: pwsh
+        run: |
+          & "$env:WINDIR\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File tests/launch-session.ps1 -Launcher emulatorLauncher/bin/Release/emulatorLauncher.exe
+      - name: Bind the session capability to the built executable
+        shell: pwsh
+        run: |
+          $bin = "emulatorLauncher/bin/Release"
+          (Get-FileHash "$bin/emulatorLauncher.exe" -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii "$bin/emulatorLauncher.session-v1.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: emulatorLauncher-windows
           path: |
             emulatorLauncher/bin/Release/emulatorLauncher.exe
             emulatorLauncher/bin/Release/EmulatorLauncher.Common.dll
+            emulatorLauncher/bin/Release/emulatorLauncher.session-v1.sha256
           if-no-files-found: error

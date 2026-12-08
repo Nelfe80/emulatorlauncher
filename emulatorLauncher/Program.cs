@@ -507,6 +507,33 @@ namespace EmulatorLauncher
         [STAThread]
         static void Main(string[] args)
         {
+            try
+            {
+                Session = LaunchSession.FromArguments(args);
+                if (Session != null) Session.Claim();
+            }
+            catch (Exception)
+            {
+                // Parse diagnostics must never include the contents of a private manifest.
+                Environment.ExitCode = (int)ExitCodes.BadCommandLine;
+                if (Session != null) Session.Finish();
+                return;
+            }
+
+            if (Session == null) { Run(args); return; }
+            try { Run(args); }
+            catch (Exception)
+            {
+                Environment.ExitCode = (int)ExitCodes.CustomError;
+                SimpleLogger.Instance.Error("[Session] Launch failed.");
+            }
+            finally { Session.Finish(); }
+        }
+
+        internal static LaunchSession Session { get; private set; }
+
+        private static void Run(string[] args)
+        {
             RegisterShellExtensions();
 
             if (args.Length == 0)
@@ -523,7 +550,7 @@ namespace EmulatorLauncher
             AppDomain.CurrentDomain.UnhandledException += OnCurrentDomainUnhandledException;
 
             SimpleLogger.Instance.Info("--------------------------------------------------------------");
-            SimpleLogger.Instance.Info("[Startup] " + Environment.CommandLine);
+            SimpleLogger.Instance.Info("[Startup] " + (Session == null ? Environment.CommandLine : "launch session " + Session.Id));
 
             // Mostly to sanitize STEAM messing up with SDL, must run before any SDL2/SDL3 dll is loaded and before any emulator is started
             SanitizeSteamEnvironment();
@@ -572,6 +599,7 @@ namespace EmulatorLauncher
             SystemConfig.ImportOverrides(SystemConfig.LoadAll(SystemConfig["system"]));
             SystemConfig.ImportOverrides(SystemConfig.LoadAll(SystemConfig["system"] + "[\"" + Path.GetFileName(SystemConfig["rom"]).Replace("=", "").Replace("#", "") + "\"]"));
             SystemConfig.ImportOverrides(cmdLine);
+            if (Session != null) Session.Apply(SystemConfig, cmdLine);
 
             // Log Retrobat version && emulatorlauncher version
             string rbVersionPath = Path.Combine(Program.AppConfig.GetFullPath("retrobat"), "system", "version.info");
@@ -783,6 +811,9 @@ namespace EmulatorLauncher
                 return;
             }
 
+            if (Session != null && Path.GetExtension(SystemConfig["rom"]).Equals(".decomp", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("This ROM requires a standalone emulator.");
+
             if (Path.GetExtension(SystemConfig["rom"]) == ".decomp")
                 SystemConfig["emulator"] = "decomp";
 
@@ -869,7 +900,10 @@ namespace EmulatorLauncher
 
             // Check if emulator is installed. Download & Install it if necessary. Propose update if available.
             Installer installer = Installer.GetInstaller();
-            if (installer != null)
+            if (Session != null && installer != null && !installer.IsInstalled())
+                throw new InvalidDataException("Session emulator is not installed.");
+
+            if (installer != null && Session == null)
             {
                 bool updatesEnabled = !SystemConfig.isOptSet("updates.enabled") || SystemConfig.getOptBoolean("updates.enabled");
 
@@ -1006,6 +1040,7 @@ namespace EmulatorLauncher
                         using (var kb = new KeyboardListener(KeyboardListener.VK_F12, true, ShowControlCenter))
                         using (var joy = new JoystickListener(Controllers.Where(c => c.Config.DeviceName != "Keyboard").ToArray(), mapping, Path.GetFileNameWithoutExtension(path.FileName)))
                         {
+                            if (Session != null) Session.Starting();
                             int exitCode = generator.RunAndWait(path);
                             if (exitCode != 0 && !joy.ProcessKilled)
                             {
