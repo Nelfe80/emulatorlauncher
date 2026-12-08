@@ -3,6 +3,15 @@ on:
   push:
     branches: [build/session-netplay-bench-windows]
   workflow_dispatch:
+    inputs:
+      launcher_run:
+        description: Successful Windows run for the matching launcher when the original artifact expires
+        type: string
+        default: '48005364988'
+      frontend_run:
+        description: Successful Windows run for the matching ES when the original artifact expires
+        type: string
+        default: '48004599222'
 permissions:
   contents: read
   actions: read
@@ -17,8 +26,8 @@ jobs:
         route: [classic, launcher, frontend, api-host, api-guest]
     env:
       FRONTEND_ROLE: ${{ matrix.route == 'api-guest' && 'client' || 'host' }}
-      LAUNCHER_RUN: ${{ matrix.route != 'classic' && '48005364988' || '' }}
-      ES_RUN: ${{ (matrix.route == 'frontend' || startsWith(matrix.route, 'api-')) && '48004599222' || '' }}
+      LAUNCHER_RUN: ${{ matrix.route != 'classic' && (inputs.launcher_run || '48005364988') || '' }}
+      ES_RUN: ${{ (matrix.route == 'frontend' || startsWith(matrix.route, 'api-')) && (inputs.frontend_run || '48004599222') || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,6 +59,49 @@ jobs:
           if ($env:LAUNCHER_RUN) { $pairArgs += @("--launcher-run", $env:LAUNCHER_RUN) }
           if ($env:ES_RUN) { $pairArgs += @("--es-run", $env:ES_RUN) }
           python @pairArgs
+      - name: Package the tested binaries for an existing Windows test installation
+        if: matrix.route == 'api-host'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bench = "$env:RUNNER_TEMP/launch-bench"
+          if (!(Test-Path "$bench/evidence/api-success.json")) { throw 'Host integration evidence missing.' }
+          & ./api-source/tools/release-framework-dependent.ps1 -NoRootCopy
+          $api = Get-ChildItem api-source/artifacts/release -Recurse -Filter RetroBat.Api.exe | Select-Object -First 1
+          if (!$api) { throw 'The API single-file build is missing.' }
+          $pkg = "$bench/package"
+          $es = "$pkg/emulationstation"
+          $plugin = "$pkg/plugins/APIExpose"
+          New-Item -ItemType Directory -Force -Path $es,$plugin | Out-Null
+          Copy-Item $api.FullName $plugin
+          $testPlugin = "$bench/host/plugins/Bench"
+          Copy-Item api-source/appsettings.json $testPlugin
+          Push-Location $testPlugin
+          try {
+            & "$plugin/RetroBat.Api.exe" --self-test
+            if ($LASTEXITCODE -ne 0) { throw 'Packaged API validation failed.' }
+          } finally { Pop-Location }
+          $notices = "$pkg/notices"
+          New-Item -ItemType Directory -Force -Path "$notices/APIExpose","$notices/EmulationStation" | Out-Null
+          Copy-Item api-source/*LICENSE*.md,api-source/NOTICE.md "$notices/APIExpose/"
+          Get-ChildItem "$bench/frontend-build" -Recurse -File -Filter 'LICENSE*' | Copy-Item -Destination "$notices/EmulationStation/"
+          Copy-Item "$bench/host/emulationstation/emulationstation.exe","$bench/host/emulationstation/emulatorLauncher.exe","$bench/host/emulationstation/EmulatorLauncher.Common.dll","$bench/host/emulationstation/emulatorLauncher.session-v1.sha256" $es
+          $expected = (Get-Content "$es/emulatorLauncher.session-v1.sha256" -Raw).Trim()
+          if ((Get-FileHash "$es/emulatorLauncher.exe").Hash -ne $expected) { throw 'Launcher digest mismatch.' }
+          $testedApi = (git -C api-source rev-parse HEAD)
+          $files = @(Get-ChildItem $pkg -File -Recurse | ForEach-Object {
+            [pscustomobject]@{ path = [IO.Path]::GetRelativePath($pkg,$_.FullName); sha256 = (Get-FileHash $_.FullName).Hash.ToLowerInvariant() }
+          })
+          [ordered]@{ retrobat = '8.4.1'; apiCommit = $testedApi; esBuildRun = $env:ES_RUN; launcherBuildRun = $env:LAUNCHER_RUN; validationRun = $env:GITHUB_RUN_ID; files = $files } |
+              ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 "$pkg/BUILD-INFO.json"
+      - name: Upload the Windows validation kit
+        if: matrix.route == 'api-host'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NelfePlay-session-v1-Windows-x64-validation
+          path: ${{ runner.temp }}/launch-bench/package/
+          if-no-files-found: error
+          retention-days: 14
       - name: Windows bench evidence
         if: always()
         uses: actions/upload-artifact@v4
