@@ -45,6 +45,9 @@ try {
         $cli.set_Item('rom',$rom)
         Check-Failure { $type.GetMethod('Apply',$instance).Invoke($s,@($settings,$cli)) }
         $cli.set_Item('system','nes')
+        $cli.set_Item('rom',(Join-Path $tmp 'Other.rom'))
+        Check-Failure { $type.GetMethod('Apply',$instance).Invoke($s,@($settings,$cli)) }
+        $cli.set_Item('rom',$rom)
         $settings.set_Item('core','wrong-default')
         $type.GetMethod('Apply',$instance).Invoke($s,@($settings,$cli))
         if ($settings.get_Item('core') -ne 'testcore' -or $settings.get_Item('netplaymode') -ne $role -or
@@ -69,21 +72,27 @@ try {
         if ((Test-Path $orphan) -or (Test-Path "$orphan.owner") -or !(Test-Path $private)) { throw 'Incorrect orphan recovery' }
         $type.GetMethod('Starting',$instance).Invoke($s,$null)
         $receipt = Get-Content "$prefix.started.json" -Raw | ConvertFrom-Json
-        if ($receipt.launcherPid -ne $PID -or $receipt.sessionId -ne $id -or $receipt.role -ne $role) { throw 'Incorrect receipt' }
+        $claim = Get-Content "$prefix.claimed-pid.json" -Raw | ConvertFrom-Json
+        if ($receipt.launcherPid -ne $PID -or $receipt.sessionId -ne $id -or $receipt.role -ne $role -or
+            $receipt.core -ne 'testcore' -or ($receipt.ports -join '_') -ne '2_12' -or
+            $claim.launcherStartTimeUtc -ne $receipt.launcherStartTimeUtc -or $claim.launcherPid -ne $PID) { throw 'Incorrect receipt' }
         $type.GetMethod('Finish',$instance).Invoke($s,$null)
         if ((Test-Path $private) -or (Test-Path "$private.owner") -or !(Test-Path "$prefix.finished.json") -or [IO.File]::ReadAllText($base) -ne 'original') { throw 'Unexpected state after session' }
     }
-    foreach ($scenario in @('expired','malformed','unknown-option')) {
+    foreach ($scenario in @('expired','malformed','duplicate-port','unknown-option')) {
         $id = [Guid]::NewGuid().ToString('N')
         $ids += $id
         $prefix = Join-Path $root $id
         $payload.sessionId = $id
+        $payload.ports = if ($scenario -eq 'duplicate-port') { @(12,12) } else { @(2,12) }
         if ($scenario -eq 'unknown-option') { $payload.options['global.netplay']='true' }
         $body = if ($scenario -eq 'malformed') { '{"' } else { $payload | ConvertTo-Json -Compress }
         [IO.File]::WriteAllText("$prefix.json",$body)
         if ($scenario -eq 'expired') { [IO.File]::SetLastWriteTimeUtc("$prefix.json",[DateTime]::UtcNow.AddMinutes(-10)) }
         $proc = Start-Process $exe -ArgumentList "-launchsession $id" -PassThru -Wait
-        if ($proc.ExitCode -eq 0 -or (Test-Path "$prefix.started.json") -or !(Test-Path "$prefix.finished.json")) { throw "Failed closed: $scenario" }
+        $finished = Get-Content "$prefix.finished.json" -Raw | ConvertFrom-Json
+        if ($proc.ExitCode -eq 0 -or $finished.exitCode -ne $proc.ExitCode -or $finished.launcherPid -ne $proc.Id -or
+            (Test-Path "$prefix.started.json") -or (Test-Path "$prefix.claimed.json")) { throw "Failed closed: $scenario" }
     }
 } catch {
     Write-Host $_.ScriptStackTrace
