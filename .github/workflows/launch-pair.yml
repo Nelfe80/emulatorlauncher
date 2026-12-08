@@ -1,0 +1,33 @@
+name: RetroBat Windows session bench
+on:
+  push:
+    branches: [build/session-netplay-bench-windows]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  netplay:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned RetroBat files in an isolated test root
+        shell: pwsh
+        run: ./tests/launch-bench/install.ps1
+      - name: Run host and guest with a local NES fixture
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tests/launch-bench/pair.py "$env:RUNNER_TEMP/launch-bench"
+      - name: Windows bench evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-netplay-evidence
+          path: ${{ runner.temp }}/launch-bench/evidence
+          if-no-files-found: ignore
+          retention-days: 7
