@@ -668,7 +668,9 @@ namespace EmulatorLauncher
 
                 if (!isBatch && !isLnkorUrl)
                 {
-                    Job.Current.AddProcess(process);
+                    bool supervised = Job.Current.AddProcess(process);
+                    if (Program.Session != null && !supervised && !process.HasExited && !Job.IsInCurrentJob(process.Id))
+                        throw new InvalidOperationException("The session emulator could not be attached to the launcher job.");
                     ApplyScreenPlacement(process);
                 }
 
@@ -679,6 +681,12 @@ namespace EmulatorLauncher
             }
             catch (Exception ex)
             {
+                if (Program.Session != null)
+                {
+                    // Never leave an unsupervised session emulator after a launcher-side failure.
+                    try { if (!process.HasExited) { process.Kill(); process.WaitForExit(); } }
+                    catch (InvalidOperationException) { } // The child already exited.
+                }
                 SimpleLogger.Instance.Error("[Generator] Error while waiting for the emulator : " + ex.Message, ex);
             }
 

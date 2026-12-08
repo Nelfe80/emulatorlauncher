@@ -267,15 +267,23 @@ namespace EmulatorLauncher
         internal void Finish()
         {
             if (!_claimed) return;
-            try { if (_privateConfig != null) File.Delete(_privateConfig); }
+            try
+            {
+                try { if (_privateConfig != null) File.Delete(_privateConfig); }
+                finally
+                {
+                    if (_configOwner != null)
+                    {
+                        string owner = _configOwner.Name;
+                        _configOwner.Dispose();
+                        if (_privateConfig == null || !File.Exists(_privateConfig)) File.Delete(owner);
+                    }
+                }
+            }
+            catch (IOException) { Environment.ExitCode = (int)ExitCodes.CustomError; }
+            catch (UnauthorizedAccessException) { Environment.ExitCode = (int)ExitCodes.CustomError; }
             finally
             {
-                if (_configOwner != null)
-                {
-                    string owner = _configOwner.Name;
-                    _configOwner.Dispose();
-                    if (_privateConfig == null || !File.Exists(_privateConfig)) File.Delete(owner);
-                }
                 if (!_started && Environment.ExitCode == 0) Environment.ExitCode = (int)ExitCodes.CustomError;
                 var receipt = ProcessIdentity();
                 receipt["exitCode"] = Environment.ExitCode;
